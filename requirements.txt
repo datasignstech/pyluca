@@ -1,1 +1,2 @@
 pandas==2.1.3
+simpleeval==1.0.8

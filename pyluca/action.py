@@ -1,6 +1,7 @@
-import re
 import json
-from typing import Union
+import re
+from typing import Any, Callable, Union
+from simpleeval import EvalWithCompoundTypes, NameNotDefined
 from pyluca.accountant import Accountant
 from pyluca.event import Event
 
@@ -22,6 +23,52 @@ _OPERATOR_CONFIG = {
     'or': lambda a, b: a or b
 }
 
+_SAFE_FUNCTIONS = {
+    'min': min,
+    'max': max,
+    'abs': abs,
+    'round': round,
+}
+
+
+class _LookupProxy:
+    def __init__(self, getter: Callable[[str], Any]):
+        self._getter = getter
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return self._getter(name)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._getter(key)
+
+    def __call__(self, key: str) -> Any:
+        return self._getter(key)
+
+
+def _eval_expression(expr: str, event: Event, accountant: Accountant, context: dict) -> Any:
+    balance_proxy = _LookupProxy(accountant.ledger.get_account_balance)
+    context_proxy = _LookupProxy(lambda k: _get_param(context[k], event, accountant, context))
+
+    def _resolve_name(node):
+        name = node.id
+        if name == 'event':
+            return event
+        if name == 'balance':
+            return balance_proxy
+        if name == 'context':
+            return context_proxy
+        if not name.startswith('_') and hasattr(event, name):
+            return getattr(event, name)
+        raise NameNotDefined(name, expr)
+
+    evaluator = EvalWithCompoundTypes(
+        functions={**_SAFE_FUNCTIONS, 'balance': balance_proxy, 'context': context_proxy},
+        names=_resolve_name,
+    )
+    return evaluator.eval(expr)
+
 
 def _apply_operator(operator: dict, event: Event, accountant: Accountant, context: dict):
     return _OPERATOR_CONFIG[operator['type']](
@@ -31,36 +78,36 @@ def _apply_operator(operator: dict, event: Event, accountant: Accountant, contex
 
 
 def _get_param(
-        key: Union[str, list, dict],
+        key: Union[str, int, float, dict, None],
         event: Event,
         accountant: Accountant,
         context: dict
 ):
     if key is None:
         return None
-    if type(key) in [int, float]:
+    if isinstance(key, (int, float)):
         return key
     if isinstance(key, dict) and key.get('type'):
         return _apply_operator(key, event, accountant, context)
-    if key.startswith('str.'):
-        return key.replace('str.', '')
-    if key.startswith('context.'):
-        next_key = key.replace('context.', '')
-        return _get_param(context[next_key], event, accountant, context)
-    if key.startswith('balance.'):
-        return accountant.ledger.get_account_balance(key.replace('balance.', ''))
-    if hasattr(event, key):
-        return event.__getattribute__(key)
+    if isinstance(key, str):
+        if key.startswith('str.'):
+            return key[4:]
+        # TODO: Remove these legacy context./balance. exact-match shortcuts once configs migrate to
+        # expression syntax (e.g. balance['SAVINGS-BANK']) for non-identifier account/context keys.
+        if key.startswith('context.') and key[8:] in context:
+            return _get_param(context[key[8:]], event, accountant, context)
+        if key.startswith('balance.') and key[8:] in accountant.config.get('accounts', {}):
+            return accountant.ledger.get_account_balance(key[8:])
+        return _eval_expression(key, event, accountant, context)
     raise NotImplementedError(f'param {key} not implemented')
 
 
 def _parse_narration(narration: str, event: Event, accountant: Accountant, context: dict):
-    matches = re.findall("\{([^}]+)\}", narration)
-    if matches:
-        for match in matches:
-            narration = re.sub(match, _get_param(match, event, accountant, context), narration)
-        narration = re.sub(r'[{}]', '', narration)
-    return narration
+    return re.sub(
+        r'\{([^}]+)\}',
+        lambda match: str(_get_param(match.group(1), event, accountant, context)),
+        narration
+    )
 
 
 def _get_narration(action: dict, event: Event, accountant: Accountant, context: dict):
@@ -79,7 +126,7 @@ def _apply_action(
         common_actions: dict,
         external_actions: dict
 ):
-    if action.get('iff') and not _get_param(action['iff'], event, accountant, context):
+    if action.get('iff') is not None and not _get_param(action['iff'], event, accountant, context):
         return
     action_type = action.get('type', 'je')
     if action_type == 'je':
