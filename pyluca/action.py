@@ -1,9 +1,9 @@
 import json
 import re
-from typing import Any, Callable, Union
-from simpleeval import EvalWithCompoundTypes, NameNotDefined
+from typing import Any, Union
 from pyluca.accountant import Accountant
 from pyluca.event import Event
+from pyluca.expression import UnsafeExpressionError, safe_eval
 
 _OPERATOR_CONFIG = {
     '*': lambda a, b: a * b,
@@ -23,51 +23,31 @@ _OPERATOR_CONFIG = {
     'or': lambda a, b: a or b
 }
 
-_SAFE_FUNCTIONS = {
-    'min': min,
-    'max': max,
-    'abs': abs,
-    'round': round,
-}
 
-
-class _LookupProxy:
-    def __init__(self, getter: Callable[[str], Any]):
-        self._getter = getter
-
-    def __getattr__(self, name: str) -> Any:
-        if name.startswith('_'):
-            raise AttributeError(name)
-        return self._getter(name)
-
-    def __getitem__(self, key: str) -> Any:
-        return self._getter(key)
-
-    def __call__(self, key: str) -> Any:
-        return self._getter(key)
-
-
+# TODO: Add a config-load-time validator (e.g. validate_actions_config) to run static
+# AST/safety checks on all action expressions upfront instead of failing only at runtime.
 def _eval_expression(expr: str, event: Event, accountant: Accountant, context: dict) -> Any:
-    balance_proxy = _LookupProxy(accountant.ledger.get_account_balance)
-    context_proxy = _LookupProxy(lambda k: _get_param(context[k], event, accountant, context))
+    def _get_event_attr(name: str) -> Any:
+        if name.startswith('_') or '__' in name:
+            raise UnsafeExpressionError(f'Access to private event attribute {name!r} is not allowed')
+        if hasattr(event, name):
+            value = getattr(event, name)
+            if callable(value):
+                raise UnsafeExpressionError(f'Access to callable event attribute {name!r} is not allowed')
+            return value
+        raise NotImplementedError(f'param {name} not implemented')
 
-    def _resolve_name(node):
-        name = node.id
-        if name == 'event':
-            return event
-        if name == 'balance':
-            return balance_proxy
-        if name == 'context':
-            return context_proxy
-        if not name.startswith('_') and hasattr(event, name):
-            return getattr(event, name)
-        raise NameNotDefined(name, expr)
+    def _get_balance(account: str) -> float:
+        return accountant.ledger.get_account_balance(account)
 
-    evaluator = EvalWithCompoundTypes(
-        functions={**_SAFE_FUNCTIONS, 'balance': balance_proxy, 'context': context_proxy},
-        names=_resolve_name,
+    def _get_context(key: str) -> Any:
+        return _get_param(context[key], event, accountant, context)
+
+    return safe_eval(
+        expr,
+        name_resolver=_get_event_attr,
+        namespaces={'event': _get_event_attr, 'balance': _get_balance, 'context': _get_context},
     )
-    return evaluator.eval(expr)
 
 
 def _apply_operator(operator: dict, event: Event, accountant: Accountant, context: dict):

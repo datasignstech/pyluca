@@ -2,9 +2,9 @@ import copy
 import json
 from datetime import datetime
 from unittest import TestCase
-from simpleeval import InvalidExpression
 from pyluca.accountant import Accountant
 from pyluca.action import apply
+from pyluca.expression import UnsafeExpressionError
 from pyluca.event import Event
 from pyluca.journal import Journal
 from pyluca.ledger import Ledger
@@ -443,7 +443,7 @@ class TestAction(TestCase):
                 'dr_account': 'FIXED_DEPOSIT',
                 'cr_account': 'SAVINGS_BANK',
                 'amount': 'max(0, balance.SAVINGS_BANK * 0.1) if amount >= 10000 else 0',
-                'narration': 'FD from {balance["SAVINGS_BANK"]} and {balance("SALARY")}'
+                'narration': 'FD from {balance["SAVINGS_BANK"]} and {balance.SALARY}'
             }
         ]
 
@@ -512,7 +512,7 @@ class TestAction(TestCase):
                 {
                     'dr_account': 'FIXED_DEPOSIT',
                     'cr_account': 'SAVINGS_BANK',
-                    'amount': 'context["amt"] + context("bonus")',
+                    'amount': 'context["amt"] + context.bonus',
                     'narration': 'FD for {context.label}',
                     'meta': {
                         'pct': 'round((context.amt / amount) * 100, 1)',
@@ -605,5 +605,5 @@ class TestAction(TestCase):
                     }
                 ]
                 accountant = Accountant(Journal(), config, '1')
-                with self.assertRaises((InvalidExpression, SyntaxError)):
+                with self.assertRaises(UnsafeExpressionError):
                     apply(event, accountant)
