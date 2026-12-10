@@ -11,5 +11,6 @@ API
    amount_counter
    balances
    event
+   expression
    journal
    ledger

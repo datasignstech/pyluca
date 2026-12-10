@@ -1,7 +1,10 @@
+import copy
+import json
 from datetime import datetime
 from unittest import TestCase
 from pyluca.accountant import Accountant
 from pyluca.action import apply
+from pyluca.expression import UnsafeExpressionError
 from pyluca.event import Event
 from pyluca.journal import Journal
 from pyluca.ledger import Ledger
@@ -420,3 +423,187 @@ class TestAction(TestCase):
         ledger = Ledger(accountant.journal, accountant.config)
         self.assertEqual(ledger.get_account_balance('FIXED_DEPOSIT'), 2000)
         self.assertEqual(ledger.get_account_balance('SAVINGS_BANK'), 18000)
+
+    def test_expression_amount_and_functions(self):
+        config = copy.deepcopy(personal_fin_config)
+        config['actions_config']['on_event']['SalaryEvent']['actions'] = [
+            {
+                'dr_account': 'SAVINGS_BANK',
+                'cr_account': 'SALARY',
+                'amount': 'amount',
+                'narration': 'Salary'
+            },
+            {
+                'dr_account': 'CHARITY',
+                'cr_account': 'SAVINGS_BANK',
+                'amount': 'round(min(amount * context.rate, 500) + abs(-10) - (20 // 4) + (7 % 4), 2)',
+                'narration': 'Charity of {round(amount * context.rate, 2)}'
+            },
+            {
+                'dr_account': 'FIXED_DEPOSIT',
+                'cr_account': 'SAVINGS_BANK',
+                'amount': 'max(0, balance.SAVINGS_BANK * 0.1) if amount >= 10000 else 0',
+                'narration': 'FD from {balance["SAVINGS_BANK"]} and {balance.SALARY}'
+            }
+        ]
+
+        accountant = Accountant(Journal(), config, '1')
+        event = SalaryEvent('1', 20000, datetime(2022, 4, 21), datetime(2022, 4, 21))
+        apply(event, accountant, context={'rate': 0.02})
+
+        # Charity: min(400, 500) + 10 - 5 + 3 = 408
+        # Savings before FD: 20000 - 408 = 19592
+        # FD: 19592 * 0.1 = 1959.2
+        self.assertEqual(accountant.ledger.get_account_balance('CHARITY'), 408)
+        self.assertAlmostEqual(accountant.ledger.get_account_balance('FIXED_DEPOSIT'), 1959.2)
+        self.assertAlmostEqual(accountant.ledger.get_account_balance('SAVINGS_BANK'), 19592 - 1959.2)
+
+        charity_entries = [je for je in accountant.journal.entries if je.account == 'CHARITY']
+        self.assertEqual(charity_entries[0].narration, 'Charity of 400.0')
+        fd_entries = [je for je in accountant.journal.entries if je.account == 'FIXED_DEPOSIT']
+        self.assertEqual(fd_entries[0].narration, 'FD from 19592.0 and 20000')
+
+    def test_expression_iff_and_short_circuit(self):
+        config = copy.deepcopy(personal_fin_config)
+        config['actions_config']['on_event']['SalaryEvent']['actions'] = [
+            {
+                'dr_account': 'SAVINGS_BANK',
+                'cr_account': 'SALARY',
+                'amount': 'event.amount',
+                'narration': 'Salary'
+            },
+            {
+                'iff': '10000 < amount < 30000 and event_id in ("1", "2")',
+                'dr_account': 'FIXED_DEPOSIT',
+                'cr_account': 'SAVINGS_BANK',
+                'amount': 'amount / 4',
+                'narration': 'Conditional FD'
+            },
+            {
+                # Short-circuit: 1 / 0 must not be evaluated when left side is False
+                'iff': 'amount < 0 and (1 / 0 > 0)',
+                'dr_account': 'CHARITY',
+                'cr_account': 'SAVINGS_BANK',
+                'amount': 100,
+                'narration': 'Should skip'
+            },
+            {
+                # Explicit boolean False skips the action
+                'iff': False,
+                'dr_account': 'CHARITY',
+                'cr_account': 'SAVINGS_BANK',
+                'amount': 100,
+                'narration': 'Should also skip'
+            }
+        ]
+
+        accountant = Accountant(Journal(), config, '1')
+        event = SalaryEvent('1', 20000, datetime(2022, 4, 21), datetime(2022, 4, 21))
+        apply(event, accountant)
+
+        self.assertEqual(accountant.ledger.get_account_balance('FIXED_DEPOSIT'), 5000)
+        self.assertEqual(accountant.ledger.get_account_balance('CHARITY'), 0)
+        self.assertEqual(accountant.ledger.get_account_balance('SAVINGS_BANK'), 15000)
+
+    def test_expression_in_context_meta_and_external_actions(self):
+        config = copy.deepcopy(personal_fin_config)
+        config['actions_config']['common_actions']['custom_fd'] = {
+            'actions': [
+                {
+                    'dr_account': 'FIXED_DEPOSIT',
+                    'cr_account': 'SAVINGS_BANK',
+                    'amount': 'context["amt"] + context.bonus',
+                    'narration': 'FD for {context.label}',
+                    'meta': {
+                        'pct': 'round((context.amt / amount) * 100, 1)',
+                        'is_large': 'amount >= 10000'
+                    }
+                }
+            ]
+        }
+        config['actions_config']['on_event']['SalaryEvent']['actions'] = [
+            {
+                'dr_account': 'SAVINGS_BANK',
+                'cr_account': 'SALARY',
+                'amount': 'amount',
+                'narration': 'Salary'
+            },
+            {
+                'type': 'action.custom_fd',
+                'context': {
+                    'amt': 'amount * 0.1',
+                    'bonus': 250,
+                    'label': "'Annual Bonus'"
+                }
+            },
+            {
+                'type': 'external_action.audit',
+                'context': {
+                    'net': 'balance.SAVINGS_BANK + balance.FIXED_DEPOSIT',
+                    'tag': "'ok' if balance.FIXED_DEPOSIT > 2000 else 'low'"
+                }
+            }
+        ]
+
+        captured = {}
+
+        def _audit(net, tag):
+            captured['net'] = net
+            captured['tag'] = tag
+
+        accountant = Accountant(Journal(), config, '1')
+        event = SalaryEvent('1', 20000, datetime(2022, 4, 21), datetime(2022, 4, 21))
+        apply(event, accountant, external_actions={'audit': _audit})
+
+        self.assertEqual(accountant.ledger.get_account_balance('FIXED_DEPOSIT'), 2250)
+        self.assertEqual(captured, {'net': 20000, 'tag': 'ok'})
+
+        fd_entry = [je for je in accountant.journal.entries if je.account == 'FIXED_DEPOSIT'][0]
+        self.assertTrue(fd_entry.narration.startswith('FD for Annual Bonus ##'))
+        meta_json = fd_entry.narration.split('##')[1]
+        self.assertEqual(json.loads(meta_json), {'pct': 10.0, 'is_large': True})
+
+    def test_expression_mixed_with_legacy_dict_operator(self):
+        config = copy.deepcopy(personal_fin_config)
+        config['actions_config']['on_event']['SalaryEvent']['actions'] = [
+            {
+                'dr_account': 'SAVINGS_BANK',
+                'cr_account': 'SALARY',
+                'amount': {'type': '+', 'a': 'amount * 0.5', 'b': 'amount * 0.5'},
+                'narration': 'Mixed legacy and expression'
+            }
+        ]
+        accountant = Accountant(Journal(), config, '1')
+        event = SalaryEvent('1', 20000, datetime(2022, 4, 21), datetime(2022, 4, 21))
+        apply(event, accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('SAVINGS_BANK'), 20000)
+
+    def test_unsafe_expressions_rejected(self):
+        unsafe_exprs = [
+            "__import__('os').system('echo pwned')",
+            "().__class__.__bases__[0].__subclasses__()",
+            "event.__class__",
+            "amount.__class__",
+            "__class__",
+            "open('/etc/passwd')",
+            "eval('1 + 1')",
+            "(lambda x: x)(1)",
+            "10 ** 10000000",
+            "'a' * 1000000",
+            "1 +",
+        ]
+        event = SalaryEvent('1', 20000, datetime(2022, 4, 21), datetime(2022, 4, 21))
+        for expr in unsafe_exprs:
+            with self.subTest(expr=expr):
+                config = copy.deepcopy(personal_fin_config)
+                config['actions_config']['on_event']['SalaryEvent']['actions'] = [
+                    {
+                        'dr_account': 'SAVINGS_BANK',
+                        'cr_account': 'SALARY',
+                        'amount': expr,
+                        'narration': 'Unsafe test'
+                    }
+                ]
+                accountant = Accountant(Journal(), config, '1')
+                with self.assertRaises(UnsafeExpressionError):
+                    apply(event, accountant)

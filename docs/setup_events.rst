@@ -125,3 +125,39 @@ We just apply the event whenever it happens and the result would be
    assert ledger.get_account_balance('LOANS') == 5000
 
 This is more close to the real-world. In simple words, events turned into journal entries!
+
+Expressions & Conditions
+************************
+
+Action fields (``amount``, ``iff``, ``context``, ``meta``, and ``{...}`` placeholders in ``narration``) accept safe Python expressions evaluated via :func:`~pyluca.expression.safe_eval` without using Python's built-in ``eval()``.
+
+.. code-block:: python
+
+   'SalaryEvent': {
+       'actions': [
+           {
+               'dr_account': 'SAVINGS_BANK',
+               'cr_account': 'SALARY',
+               'amount': 'amount',
+               'narration': 'Salary credit'
+           },
+           {
+               'iff': '10000 < amount < 30000 and not risky',
+               'dr_account': 'FIXED_DEPOSIT',
+               'cr_account': 'SAVINGS_BANK',
+               'amount': 'round(min(amount * context.rate, balance.SAVINGS_BANK), 2)',
+               'narration': 'Auto FD of {round(amount * context.rate, 2)} from {balance.SAVINGS_BANK}',
+               'meta': {
+                   'is_large': 'amount >= 20000'
+               }
+           }
+       ]
+   }
+
+Supported syntax:
+
+* **Lookups:** event attributes (``amount`` or ``event.amount``), account balances (``balance.SAVINGS_BANK`` or ``balance["SAVINGS-BANK"]``), and runtime/shared context (``context.rate`` or ``context["rate"]``)
+* **Operators:** ``+``, ``-``, ``*``, ``/``, ``//``, ``%``, unary ``+``/``-``/``not``, ``and``, ``or``, comparisons (``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``in``, ``not in``, ``is``, ``is not``), and inline conditionals (``a if cond else b``)
+* **Safe built-ins:** ``min``, ``max``, ``abs``, ``round``
+
+Legacy ``{'type': ..., 'a': ..., 'b': ...}`` operator dicts and ``str.`` prefixes continue to work for backwards compatibility. Unsafe syntax (arbitrary calls, ``__``/private attributes, ``**``, comprehensions, lambdas, or oversized operations) raises :class:`~pyluca.expression.UnsafeExpressionError`.
