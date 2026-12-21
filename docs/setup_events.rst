@@ -100,6 +100,23 @@ We just setup the events that happen in the real world. They are more intuitive 
    }
 
 
+.. note::
+
+   For journal entry (``type: 'je'``) actions, you can also use the compact list shorthand
+   ``[dr_account, cr_account, amount, narration, iff]`` (where ``narration`` and ``iff`` are optional):
+
+   .. code-block:: python
+
+      'actions': [
+          ['SAVINGS_BANK', 'SALARY', 'amount', 'Salary credit'],
+          ['RISKY_LOANS', 'SAVINGS_BANK', 'amount', 'Risky lend', 'risky'],
+      ]
+
+   This shorthand applies only to ``je`` actions. Use the ``dict`` format for ``je`` actions that
+   need ``meta``, as well as for ``action.*`` and ``external_action.*`` action types. Both formats
+   can be mixed within the same ``actions`` list.
+
+
 We are all set to construct the events and apply them. This can be done by :meth:`~pyluca.action.apply()` method as below
 
 .. code-block:: python

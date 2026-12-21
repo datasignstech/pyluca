@@ -98,14 +98,37 @@ def _get_narration(action: dict, event: Event, accountant: Accountant, context: 
     return narration
 
 
+def _normalize_action(action: Union[dict, list]) -> dict:
+    if isinstance(action, dict):
+        return action
+    if isinstance(action, list):
+        if len(action) < 3 or len(action) > 5:
+            raise ValueError(
+                'Action list shorthand must have 3 to 5 elements: '
+                '[dr_account, cr_account, amount, narration, iff]'
+            )
+        normalized = {
+            'type': 'je',
+            'dr_account': action[0],
+            'cr_account': action[1],
+            'amount': action[2],
+            'narration': action[3] if len(action) > 3 and action[3] is not None else '',
+        }
+        if len(action) > 4 and action[4] is not None:
+            normalized['iff'] = action[4]
+        return normalized
+    raise TypeError(f'Action must be a dict or list, got {type(action).__name__}')
+
+
 def _apply_action(
-        action: dict,
+        action: Union[dict, list],
         event: Event,
         accountant: Accountant,
         context: dict,
         common_actions: dict,
         external_actions: dict
 ):
+    action = _normalize_action(action)
     if action.get('iff') is not None and not _get_param(action['iff'], event, accountant, context):
         return
     action_type = action.get('type', 'je')
