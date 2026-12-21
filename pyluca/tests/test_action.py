@@ -3,7 +3,7 @@ import json
 from datetime import datetime
 from unittest import TestCase
 from pyluca.accountant import Accountant
-from pyluca.action import apply
+from pyluca.action import apply, _normalize_action
 from pyluca.expression import UnsafeExpressionError
 from pyluca.event import Event
 from pyluca.journal import Journal
@@ -607,3 +607,163 @@ class TestAction(TestCase):
                 accountant = Accountant(Journal(), config, '1')
                 with self.assertRaises(UnsafeExpressionError):
                     apply(event, accountant)
+
+    def test_list_shorthand(self):
+        config = {
+            'account_types': personal_fin_config['account_types'],
+            'accounts': personal_fin_config['accounts'],
+            'rules': {},
+            'actions_config': {
+                'common_actions': {
+                    'charity': {
+                        'actions': [
+                            [
+                                'CHARITY',
+                                'SAVINGS_BANK',
+                                {'type': '*', 'a': 'amount', 'b': 0.01},
+                                'Give charity to {context.to} on {context.date}'
+                            ]
+                        ]
+                    }
+                },
+                'on_event': {
+                    'SalaryEvent': {
+                        'actions': [
+                            ['SAVINGS_BANK', 'SALARY', 'amount', 'Salary']
+                        ]
+                    },
+                    'InvestMFEvent': {
+                        'actions': [
+                            ['MUTUAL_FUNDS', 'SAVINGS_BANK', 'amount']
+                        ]
+                    },
+                    'LendEvent': {
+                        'actions': [
+                            ['LOANS', 'SAVINGS_BANK', 'amount', 'Lend', 'not risky'],
+                            ['RISKY_LOANS', 'SAVINGS_BANK', 'amount', 'Risky lend', 'risky']
+                        ]
+                    },
+                    'FreelancingSalaryEvent': {
+                        'actions': [
+                            ['SAVINGS_BANK', 'SALARY', 'amount', 'Freelancing', None],
+                            {
+                                'type': 'action.charity',
+                                'context': {
+                                    'to': 'str.TATA Trusts',
+                                    'date': 'str.10/05/2022'
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+
+        accountant = Accountant(Journal(), config, '1')
+
+        apply(SalaryEvent('1', 20000, datetime(2022, 4, 21), datetime(2022, 4, 21)), accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('SALARY'), 20000)
+        self.assertEqual(accountant.ledger.get_account_balance('SAVINGS_BANK'), 20000)
+        self.assertEqual(accountant.journal.entries[0].narration, 'Salary')
+
+        apply(InvestMFEvent('2', 10000, datetime(2022, 4, 22), datetime(2022, 4, 22)), accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('MUTUAL_FUNDS'), 10000)
+        self.assertEqual(accountant.ledger.get_account_balance('SAVINGS_BANK'), 10000)
+        self.assertEqual(accountant.journal.entries[2].narration, '')
+
+        apply(LendEvent('3', 3000, '2022-6-21', datetime(2022, 4, 23), datetime(2022, 4, 23)), accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('LOANS'), 3000)
+        self.assertEqual(accountant.ledger.get_account_balance('RISKY_LOANS'), 0)
+
+        apply(LendEvent('4', 2000, '2022-6-21', datetime(2022, 4, 24), datetime(2022, 4, 24), risky=True), accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('LOANS'), 3000)
+        self.assertEqual(accountant.ledger.get_account_balance('RISKY_LOANS'), 2000)
+
+        apply(FreelancingSalaryEvent('5', 10000, datetime(2022, 4, 25), datetime(2022, 4, 25)), accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('CHARITY'), 100)
+        self.assertEqual(accountant.ledger.get_account_balance('SAVINGS_BANK'), 14900)
+        charity_entries = [je for je in accountant.journal.entries if je.account == 'CHARITY']
+        self.assertEqual(charity_entries[0].narration, 'Give charity to TATA Trusts on 10/05/2022')
+
+    def test_list_shorthand_mixed_with_dict_and_none_narration(self):
+        config = {
+            'account_types': personal_fin_config['account_types'],
+            'accounts': personal_fin_config['accounts'],
+            'rules': {},
+            'actions_config': {
+                'on_event': {
+                    'LendEvent': {
+                        'actions': [
+                            ['LOANS', 'SAVINGS_BANK', 'amount', None, {'type': '!', 'a': 'risky'}],
+                            {
+                                'iff': 'risky',
+                                'dr_account': 'RISKY_LOANS',
+                                'cr_account': 'SAVINGS_BANK',
+                                'amount': 'amount',
+                                'narration': 'Risky lend',
+                                'meta': {'due_date': 'due_date'}
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+
+        accountant = Accountant(Journal(), config, '1')
+        apply(LendEvent('1', 5000, '2022-6-21', datetime(2022, 4, 21), datetime(2022, 4, 21)), accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('LOANS'), 5000)
+        self.assertEqual(accountant.journal.entries[0].narration, '')
+
+        apply(LendEvent('2', 4000, '2022-6-21', datetime(2022, 4, 22), datetime(2022, 4, 22), risky=True), accountant)
+        self.assertEqual(accountant.ledger.get_account_balance('RISKY_LOANS'), 4000)
+        self.assertEqual(accountant.journal.entries[2].narration, 'Risky lend ##{"due_date": "2022-6-21"}##')
+
+    def test_list_shorthand_validation(self):
+        self.assertEqual(
+            _normalize_action(['SAVINGS_BANK', 'SALARY', 'amount', 'Salary']),
+            {
+                'type': 'je',
+                'dr_account': 'SAVINGS_BANK',
+                'cr_account': 'SALARY',
+                'amount': 'amount',
+                'narration': 'Salary'
+            }
+        )
+        self.assertEqual(
+            _normalize_action(['SAVINGS_BANK', 'SALARY', 'amount', 'Salary', 'is_valid']),
+            {
+                'type': 'je',
+                'dr_account': 'SAVINGS_BANK',
+                'cr_account': 'SALARY',
+                'amount': 'amount',
+                'narration': 'Salary',
+                'iff': 'is_valid'
+            }
+        )
+
+        base_config = {
+            'account_types': personal_fin_config['account_types'],
+            'accounts': personal_fin_config['accounts'],
+            'rules': {},
+        }
+        event = SalaryEvent('1', 1000, datetime(2022, 4, 21), datetime(2022, 4, 21))
+
+        for bad_action in [
+            ['SAVINGS_BANK', 'SALARY'],
+            ['SAVINGS_BANK', 'SALARY', 'amount', 'Salary', None, 'extra']
+        ]:
+            config = {
+                **base_config,
+                'actions_config': {'on_event': {'SalaryEvent': {'actions': [bad_action]}}}
+            }
+            accountant = Accountant(Journal(), config, '1')
+            with self.assertRaises(ValueError):
+                apply(event, accountant)
+
+        config = {
+            **base_config,
+            'actions_config': {'on_event': {'SalaryEvent': {'actions': ['invalid']}}}
+        }
+        accountant = Accountant(Journal(), config, '1')
+        with self.assertRaises(TypeError):
+            apply(event, accountant)
