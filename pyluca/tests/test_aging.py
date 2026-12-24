@@ -258,6 +258,20 @@ class TestAging(TestCase):
             )
         self.assertEqual(e.exception.__str__(), 'Invalid previous aging! accounts not matching')
 
+    def test_get_accounts_aging_with_sl_no_from_one(self):
+        entries = [
+            JournalEntry(1, 'LOANS', 100, 0, datetime(2022, 8, 9), 'To a', 'person1', None),
+            JournalEntry(2, 'LOANS', 200, 0, datetime(2022, 8, 10), 'To b', 'person1', None),
+        ]
+        aging = get_accounts_aging(account_config, entries, ['LOANS'], datetime(2022, 8, 9))
+        self.assertEqual(len(aging['LOANS'].ages), 1)
+
+        aging = get_accounts_aging(
+            account_config, entries, ['LOANS'], datetime(2022, 8, 10), previous_aging=aging
+        )
+        self.assertEqual(len(aging['LOANS'].ages), 2)
+        self.assertEqual(aging['LOANS'].last_sl_no, 2)
+
     def test_with_meta_ac_payments(self):
         accountant = Accountant(Journal(), account_config, 'person1')
         accountant.enter_journal('SAVINGS_BANK', 'LOANS', 200, datetime(2022, 8, 9), 'Salary', 'event1')
