@@ -121,7 +121,6 @@ def get_accounts_aging(
         return entry.date <= as_of and aging.get(entry.account) is not None \
                and (previous_aging is None or entry.sl_no > previous_aging[entry.account].last_sl_no)
 
-    entries = entries[max([aging.last_sl_no for aging in previous_aging.values()]) + 1:] if previous_aging else entries
     for entry in entries:
         if not should_entry_applied(entry):
             continue
